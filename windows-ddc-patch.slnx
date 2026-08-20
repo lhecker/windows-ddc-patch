@@ -1,0 +1,8 @@
+<Solution>
+  <Configurations>
+    <Platform Name="ARM64" />
+    <Platform Name="x64" />
+    <Platform Name="x86" />
+  </Configurations>
+  <Project Path="windows-ddc-patch.vcxproj" Id="26dc087a-6d6f-43fa-974a-666176bd7cdb" />
+</Solution>
