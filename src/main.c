@@ -6,6 +6,8 @@
 #include <physicalmonitorenumerationapi.h>
 #include <powrprof.h>
 
+#include <stdatomic.h>
+
 #ifndef NDEBUG
 #include <stdio.h>
 #define DEBUG_PRINT(...) wprintf(__VA_ARGS__)
@@ -26,24 +28,16 @@ typedef struct MONITOR_CONTEXT {
     MONITOR_CACHE* monitors;
     DWORD monitor_count;
 
-    // Reused for every leading-edge submission.
-    PTP_WORK work;
-
     // Protected by debounce_lock. While active, only the latest trailing value is retained.
-    ULONG leading_percent;
-    ULONG trailing_percent;
-    BOOL work_active;
-    BOOL trailing_pending;
-    SRWLOCK debounce_lock;
+    atomic_int percent;
 } MONITOR_CONTEXT;
 
-static MONITOR_CONTEXT monitor_context = {
-    .debounce_lock = SRWLOCK_INIT,
+static MONITOR_CONTEXT s_monitor_context = {
+    .percent = -1,
 };
 
 ULONG callback(PVOID context, ULONG type, PVOID setting);
-static VOID CALLBACK brightness_worker(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work);
-static void apply_brightness(MONITOR_CONTEXT* monitor_context, ULONG percent);
+static void apply_brightness(ULONG percent);
 static void hash_append_wstr(ULONGLONG* hash, LPCWCH str);
 static ULONGLONG hash_monitor_topology(const DISPLAY_DEVICEW* display_device, const PHYSICAL_MONITOR* monitors, DWORD monitor_count);
 static BOOL is_transient_ddc_error(DWORD error);
@@ -56,22 +50,28 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE previous_instance, PWSTR comma
 int main(int argc, wchar_t* argv[])
 #endif
 {
-    monitor_context.work = CreateThreadpoolWork(brightness_worker, &monitor_context, NULL);
-    if (monitor_context.work == NULL) {
-        return GetLastError();
-    }
-
     const DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS params = {
         .Callback = callback,
-        .Context = &monitor_context,
     };
     HPOWERNOTIFY notify;
     DWORD error = PowerSettingRegisterNotification(&GUID_DEVICE_POWER_POLICY_VIDEO_BRIGHTNESS, DEVICE_NOTIFY_CALLBACK, (HANDLE)&params, &notify);
     if (error != ERROR_SUCCESS) {
-        CloseThreadpoolWork(monitor_context.work);
         return error;
     }
-    TerminateThread(GetCurrentThread(), 0);
+
+    for (int percent = -1;;) {
+        for (;;) {
+            int p = atomic_load_explicit(&s_monitor_context.percent, memory_order_relaxed);
+            if (p != percent) {
+                percent = p;
+                break;
+            }
+            WaitOnAddress((void*)&s_monitor_context.percent, &p, sizeof(p), INFINITE);
+        }
+        apply_brightness(percent);
+    }
+
+    return 0;
 }
 
 static BOOL is_transient_ddc_error(DWORD error)
@@ -138,55 +138,15 @@ static ULONGLONG hash_monitor_topology(const DISPLAY_DEVICEW* display_device, co
 
 ULONG callback(PVOID context, ULONG type, PVOID setting)
 {
-    MONITOR_CONTEXT* monitor_context = context;
     ULONG percent;
     memcpy(&percent, &((PPOWERBROADCAST_SETTING)setting)->Data, sizeof(percent));
-
     DEBUG_PRINT(L"Policy brightness -> %u%%\n", percent);
-
-    BOOL submit = FALSE;
-    AcquireSRWLockExclusive(&monitor_context->debounce_lock);
-    if (monitor_context->work_active) {
-        monitor_context->trailing_percent = percent;
-        monitor_context->trailing_pending = TRUE;
-    } else {
-        monitor_context->leading_percent = percent;
-        monitor_context->work_active = TRUE;
-        submit = TRUE;
-    }
-    ReleaseSRWLockExclusive(&monitor_context->debounce_lock);
-
-    if (submit) {
-        SubmitThreadpoolWork(monitor_context->work);
-    }
+    atomic_store_explicit(&s_monitor_context.percent, percent, memory_order_relaxed);
+    WakeByAddressAll((void*)&s_monitor_context.percent);
     return 0;
 }
 
-static VOID CALLBACK brightness_worker(PTP_CALLBACK_INSTANCE instance, PVOID context, PTP_WORK work)
-{
-    MONITOR_CONTEXT* monitor_context = context;
-    ULONG percent;
-
-    AcquireSRWLockExclusive(&monitor_context->debounce_lock);
-    percent = monitor_context->leading_percent;
-    ReleaseSRWLockExclusive(&monitor_context->debounce_lock);
-
-    for (;;) {
-        apply_brightness(monitor_context, percent);
-
-        AcquireSRWLockExclusive(&monitor_context->debounce_lock);
-        if (!monitor_context->trailing_pending) {
-            monitor_context->work_active = FALSE;
-            ReleaseSRWLockExclusive(&monitor_context->debounce_lock);
-            return;
-        }
-        percent = monitor_context->trailing_percent;
-        monitor_context->trailing_pending = FALSE;
-        ReleaseSRWLockExclusive(&monitor_context->debounce_lock);
-    }
-}
-
-static void apply_brightness(MONITOR_CONTEXT* monitor_context, ULONG percent)
+static void apply_brightness(ULONG percent)
 {
     PHYSICAL_MONITOR* monitors = NULL;
     DWORD monitor_count = 0;
@@ -225,21 +185,21 @@ static void apply_brightness(MONITOR_CONTEXT* monitor_context, ULONG percent)
     monitors_acquired = TRUE;
 
     ULONGLONG topology_hash = hash_monitor_topology(&display_device, monitors, monitor_count);
-    if (topology_hash != monitor_context->topology_hash || monitor_count != monitor_context->monitor_count) {
+    if (topology_hash != s_monitor_context.topology_hash || monitor_count != s_monitor_context.monitor_count) {
         MONITOR_CACHE* cache = HeapAlloc(GetProcessHeap(), HEAP_ZERO_MEMORY, monitor_count * sizeof(*cache));
         if (cache == NULL) {
             goto cleanup;
         }
-        if (monitor_context->monitors != NULL) {
-            HeapFree(GetProcessHeap(), 0, monitor_context->monitors);
+        if (s_monitor_context.monitors != NULL) {
+            HeapFree(GetProcessHeap(), 0, s_monitor_context.monitors);
         }
-        monitor_context->topology_hash = topology_hash;
-        monitor_context->monitors = cache;
-        monitor_context->monitor_count = monitor_count;
+        s_monitor_context.topology_hash = topology_hash;
+        s_monitor_context.monitors = cache;
+        s_monitor_context.monitor_count = monitor_count;
     }
 
     for (DWORD index = 0; index < monitor_count; ++index) {
-        MONITOR_CACHE* cache = &monitor_context->monitors[index];
+        MONITOR_CACHE* cache = &s_monitor_context.monitors[index];
         HANDLE monitor = monitors[index].hPhysicalMonitor;
         if (!cache->valid) {
             if (!get_brightness(monitor, &cache->current, &cache->maximum)) {
